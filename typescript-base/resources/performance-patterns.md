@@ -1,207 +1,93 @@
-# Performance Patterns (Hot Path Focus)
+# TypeScript Base: Performance & Safety Patterns
 
-Use these patterns when code runs in tight loops (game loop, render loop, physics, real-time processing).
+This document serves as a reference manual for the `typescript-base` skill, containing practical examples of strict typing and performance-critical patterns.
 
-## 1. Memory Management & GC
-
-Creating objects inside a loop causes Garbage Collection pauses (frame hiccups, latency spikes).
-
-### Bad: Allocating Every Frame
+## Discriminated Unions Over Boolean Flags
 
 ```typescript
-// Runs 60 times per second - creates a NEW object every frame
-function update(): DamageResult {
-	const damage = { raw: 10, final: 5 };
-	return damage;
+// Bad: ambiguous state
+interface State {
+	isLoading: boolean;
+	error: string | null;
+	data: any;
+}
+
+// Good: each state is explicit
+type State =
+	| { kind: "idle" }
+	| { kind: "loading" }
+	| { kind: "success"; data: Data }
+	| { kind: "error"; message: string };
+```
+
+## Branded Types for Domain Safety
+
+```typescript
+type UserId = string & { readonly __brand: unique symbol };
+type OrderId = string & { readonly __brand: unique symbol };
+
+function createUserId(raw: string): UserId {
+	if (!raw.startsWith("usr_")) throw new Error("Invalid user ID");
+	return raw as UserId;
+}
+
+// Compile error: cannot pass UserId where OrderId expected
+function getOrder(id: OrderId): Order { /* ... */ }
+```
+
+## Result Type Over Exceptions
+
+```typescript
+type Result<T, E = Error> =
+	| { ok: true; value: T }
+	| { ok: false; error: E };
+
+function ok<T>(value: T): Result<T, never> {
+	return { ok: true, value };
+}
+
+function err<E>(error: E): Result<never, E> {
+	return { ok: false, error };
 }
 ```
 
-### Good: Object Pooling / Reusing
+## Exhaustive Pattern Matching
 
 ```typescript
-// Allocated ONCE at startup
-const damageResult = { raw: 0, final: 0 };
-
-function update(): DamageResult {
-	damageResult.raw = 10;
-	damageResult.final = 5;
-	return damageResult;
-}
-```
-
-### Generic Object Pool
-
-```typescript
-class ObjectPool<T> {
-	private pool: T[] = [];
-	private factory: () => T;
-	private reset: (obj: T) => void;
-
-	constructor(factory: () => T, reset: (obj: T) => void, initialSize: number) {
-		this.factory = factory;
-		this.reset = reset;
-		for (let i = 0; i < initialSize; i++) {
-			this.pool.push(factory());
-		}
-	}
-
-	acquire(): T {
-		return this.pool.pop() ?? this.factory();
-	}
-
-	release(obj: T): void {
-		this.reset(obj);
-		this.pool.push(obj);
-	}
+function assertNever(value: never): never {
+	throw new Error(`Unexpected value: ${value}`);
 }
 
-// Usage
-const vectorPool = new ObjectPool(
-	() => ({ x: 0, y: 0 }),
-	(v) => { v.x = 0; v.y = 0; },
-	100
-);
-
-function update(): void {
-	const pos = vectorPool.acquire();
-	pos.x = 10;
-	pos.y = 20;
-	// ... use pos ...
-	vectorPool.release(pos);
-}
-```
-
-## 2. TypedArrays Over Standard Arrays
-
-For numeric data (HP, positions, physics), standard arrays `[]` are slow (hash maps internally). Use TypedArrays for contiguous memory.
-
-| Type | Use Case |
-|------|----------|
-| `Int32Array` | HP, enum IDs, flags, counters |
-| `Float32Array` | Positions, physics, percentages |
-| `Uint8Array` | Byte data, binary flags |
-| `Float64Array` | High-precision calculations |
-
-```typescript
-// Bad: standard array (hash map, GC pressure)
-const positions: number[] = new Array(1000).fill(0);
-
-// Good: TypedArray (contiguous memory, no GC)
-const positionsX = new Float32Array(1000);
-const positionsY = new Float32Array(1000);
-
-// Struct of Arrays (SoA) is faster than Array of Structs (AoS)
-// because of CPU cache locality
-function updatePositions(count: number, dt: number): void {
-	for (let i = 0; i < count; i++) {
-		positionsX[i] += velocitiesX[i] * dt;
-		positionsY[i] += velocitiesY[i] * dt;
+function handleState(state: State): string {
+	switch (state.kind) {
+		case "idle": return "Waiting...";
+		case "loading": return "Loading...";
+		case "success": return state.data;
+		case "error": return state.message;
+		default: return assertNever(state);
 	}
 }
 ```
 
-## 3. Lookup Tables (O(1) Access)
-
-Never use `switch` or `if/else` chains for data-driven lookups. Use a `Record` or `Map`.
+## Dispatcher Pattern (Replace Switch Chains)
 
 ```typescript
-// Bad: O(n) linear search
-function getItemDamage(itemId: string): number {
-	switch (itemId) {
-		case "sword": return 10;
-		case "axe": return 15;
-		case "bow": return 8;
-		default: return 0;
-	}
+// Bad: growing switch
+switch (action) {
+	case "attack": handleAttack(); break;
+	case "defend": handleDefend(); break;
+	// ... grows forever
 }
 
-// Good: O(1) lookup
-const ITEM_DAMAGE = {
-	sword: 10,
-	axe: 15,
-	bow: 8,
-} as const;
+// Good: O(1) lookup dispatcher
+const ACTION_HANDLERS = {
+	attack: handleAttack,
+	defend: handleDefend,
+} as const satisfies Record<string, () => void>;
 
-type ItemId = keyof typeof ITEM_DAMAGE;
+type ActionType = keyof typeof ACTION_HANDLERS;
 
-function getItemDamage(itemId: ItemId): number {
-	return ITEM_DAMAGE[itemId];
+function dispatch(action: ActionType): void {
+	ACTION_HANDLERS[action]();
 }
 ```
-
-## 4. Loop Optimization
-
-```typescript
-// Bad: method calls + temporary arrays in hot path
-function processEntities(entities: Entity[]): number[] {
-	return entities
-		.filter(e => e.active)
-		.map(e => e.health * e.modifier)
-		.filter(h => h > 0);
-}
-
-// Good: single pass, no allocations
-function processEntities(entities: Entity[], output: number[]): number {
-	let count = 0;
-	for (let i = 0; i < entities.length; i++) {
-		const e = entities[i];
-		if (!e.active) continue;
-		const health = e.health * e.modifier;
-		if (health <= 0) continue;
-		output[count++] = health;
-	}
-	return count;
-}
-```
-
-## 5. Avoid Closures in Hot Paths
-
-Closures capture their surrounding scope, which prevents GC from collecting those variables.
-
-```typescript
-// Bad: closure captures entire scope every frame
-function createUpdater(world: World) {
-	return function update() {
-		// world reference is held even if only one property is needed
-		world.entities.forEach(e => e.tick());
-	};
-}
-
-// Good: extract only what you need
-function createUpdater(entities: Entity[]) {
-	return function update() {
-		for (let i = 0; i < entities.length; i++) {
-			entities[i].tick();
-		}
-	};
-}
-```
-
-## 6. String Operations
-
-```typescript
-// Bad: string concatenation in loops (creates new strings each time)
-let result = "";
-for (const item of items) {
-	result += item.name + ", ";
-}
-
-// Good: array join (single allocation)
-const result = items.map(i => i.name).join(", ");
-
-// For hot paths: pre-allocated buffer
-const buffer: string[] = [];
-for (let i = 0; i < items.length; i++) {
-	buffer[i] = items[i].name;
-}
-const result = buffer.join(", ");
-```
-
-## 7. When to Optimize
-
-| Path | Priority | Approach |
-|------|----------|----------|
-| Game loop / render | Critical | Zero allocations, TypedArrays, object pools |
-| Event handlers (60Hz+) | High | Minimize allocations, reuse objects |
-| API responses | Medium | Readability first, profile if slow |
-| Config / setup | Low | Clean code, no optimization needed |
